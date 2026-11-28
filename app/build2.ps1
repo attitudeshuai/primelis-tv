@@ -8,12 +8,13 @@
   需要：JDK 17、Android SDK（build-tools + platforms）。
 
 .EXAMPLE
-  .\build.ps1
+  .\build2.ps1
 #>
 [CmdletBinding()]
 param(
     [string]$SdkRoot = '',
-    [string]$BuildTools = ''
+    [string]$BuildTools = '',
+    [string]$KeyStore = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,7 +42,13 @@ Write-Host "platform  : $Platform"
 
 $out = Join-Path $root 'out'
 $gen = Join-Path $out 'gen'
-Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $out) {
+    $outputDir = Get-Item -LiteralPath $out -Force
+    if ($outputDir.FullName -ne $out -or ($outputDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected build output directory: $($outputDir.FullName)"
+    }
+    Remove-Item -LiteralPath $outputDir.FullName -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path "$out\classes", "$out\dex", "$gen" | Out-Null
 
 # 1) 资源编译 + 链接（同时生成 R.java）
@@ -51,7 +58,6 @@ if ($LASTEXITCODE -ne 0) { throw "aapt2 compile 失败" }
 
 & "$BuildTools\aapt2.exe" link -o "$out\base.apk" -I $androidJar `
     --manifest "$root\AndroidManifest.xml" `
-    --min-sdk-version 21 --target-sdk-version 33 --version-code 2 --version-name 1.1 `
     --java "$gen" `
     "$out\res.zip"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link 失败" }
@@ -84,7 +90,7 @@ if ($LASTEXITCODE -ne 0) { throw "zipalign 失败" }
 
 # 6) 签名
 Write-Host "[6/6] apksigner"
-$ks = Join-Path $root 'keystore.jks'
+$ks = if ($KeyStore) { (Resolve-Path -LiteralPath $KeyStore).Path } else { Join-Path $root 'keystore.jks' }
 if (-not (Test-Path $ks)) {
     & keytool -genkeypair -keystore $ks -alias tvkit -keyalg RSA -keysize 2048 -validity 10000 `
         -storepass tvkit123 -keypass tvkit123 -dname "CN=Primelis, O=Personal, C=CN"
@@ -94,6 +100,7 @@ if (-not (Test-Path $ks)) {
     --ks-key-alias tvkit --out "$out\Primelis-TV.apk" "$out\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "apksigner 失败" }
 & "$BuildTools\apksigner.bat" verify --print-certs "$out\Primelis-TV.apk"
+if ($LASTEXITCODE -ne 0) { throw "APK signature verification failed" }
 
 Write-Host "`n产物: $out\Primelis-TV.apk" -ForegroundColor Green
 "{0:N1} MB" -f ((Get-Item "$out\Primelis-TV.apk").Length / 1MB)

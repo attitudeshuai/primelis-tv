@@ -18,7 +18,7 @@
 
 | 功能 | 说明 |
 | :--- | :--- |
-| 开机第一屏 | TCL 固件限制下用「无障碍守护 + 前台轮询」实现，开机自动进入 |
+| 开机第一屏 | 支持的 TCL 固件直接打开 Primelis，开机广播和守护兜底 |
 | 一键直播 | 跳转到 SwiftTV（需自行安装）播放 CCTV / 卫视 |
 | 我的应用 | 自己添加 / 移除 / 排序 / 卸载已装应用，网格展示 |
 | 移动模式 | 选中应用按菜单键 →「移动」→ 方向键挪位置 → OK 确认 |
@@ -44,7 +44,7 @@
 
 用电视自带的「多屏互动」「电视助手」一类应用，选择本地 APK 安装（电视上要按一次「同意」）。
 
-### 方式三：adb（推荐，能顺手把权限配好）
+### 方式三：adb（适用于允许 adb 安装的机型）
 
 ```bash
 adb connect <电视IP>:5555
@@ -56,7 +56,7 @@ adb install -r apk/Primelis-TV-1.0.apk
 ```bash
 # 允许后台弹页面（主页键接管需要）
 adb shell appops set app.tvkit.modeswitch SYSTEM_ALERT_WINDOW allow
-# 允许写系统设置（装新版本后自己把无障碍服务加回来）
+# 允许亮屏后恢复 Primelis 自己的无障碍服务
 adb shell pm grant app.tvkit.modeswitch android.permission.WRITE_SECURE_SETTINGS
 # 电池优化白名单
 adb shell cmd deviceidle whitelist +app.tvkit.modeswitch
@@ -70,13 +70,7 @@ adb shell cmd deviceidle whitelist +app.tvkit.modeswitch
 
 ## 关于 TCL 固件
 
-这些限制是实机（TCL MT5879 / Android 11）验证过的：
-
-- `boot_app_componentname` 只认声明 HOME 的桌面应用，普通应用设了也不生效
-- 非白名单应用收不到 `BOOT_COMPLETED`，也不允许开机绑定无障碍服务
-- 系统会冻结后台进程（`FreezeManager`），所以守护被标 `crashed` 后需要重启才恢复
-
-所以实现是：**开机广播立刻拉起 + 无障碍守护轮询前台（250ms）+ 前台服务保活**，三条腿互相兜底。
+TCL MT5879 国行版通过多屏互动安装。支持「开机进入」的固件读取 `system` 下的 `boot_app_mode` 和 `boot_app_componentname`，可由固件直接打开 Primelis。守护用于返回首页，待机时暂停并退出无障碍服务，亮屏稳定后恢复。[TCL 开机与待机配置及验证](docs/tcl-boot.md)
 
 ## 兼容性
 
@@ -151,13 +145,7 @@ APK 里打包了 **3 段视频 + 6 张图片**（`res/raw/`），首次启动后
 
 ## 守护什么时候会失效
 
-TCL 固件会冻结后台进程；我们的无障碍守护被标记 `crashed` 后系统不会自动重绑，此时开机不进 Primelis、
-按主页会掉到 TCL 桌面。**恢复方法：重启电视（约 10 秒）。**
-
-测过三条"免重启"路径都无效（应用内改设置、组件停用/启用、直接写 `accessibility_enabled`）——
-AMS 只认 shell 或系统设置界面的改动，而这台 TCL 固件**没有无障碍设置页**。
-
-常见触发：**安装新版本**、内存紧张时被系统杀。工具链的约定是「装完立即重启并验证」。
+系统冻结进程或升级 APK 后，守护可能处于已启用但未绑定的状态。若主页键落到 TCL 桌面，先用 `adb shell dumpsys accessibility` 查看守护是否启用和绑定，再重启电视验证。支持固件「开机进入」的电视仍可由固件直接启动 Primelis。
 
 首页右下角「守护状态」可随时确认当前状态。
 

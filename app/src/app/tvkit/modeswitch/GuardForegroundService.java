@@ -1,205 +1,240 @@
 package app.tvkit.modeswitch;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.PowerManager;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.Log;
 
-/**
- * 常驻前台服务：
- * 1) 让进程活着（TCL 的 FreezeManager 会冻结后台进程）
- * 2) **待机时摘掉无障碍守护、亮屏时放回** —— 这是 Aerial 在 TCL MT5879 固件上的结论：
- *    守护启用状态下电视无法从待机唤醒（Aerial issue #371），熄屏摘掉就能正常唤醒。
- * 3) 用 UsageStats 兜底盯前台（无障碍被系统标 crashed 时的备用通道）。
- *
- * 需要一次授权：adb shell pm grant app.tvkit.modeswitch android.permission.WRITE_SECURE_SETTINGS
- */
+import java.util.ArrayList;
+import java.util.List;
+
 public class GuardForegroundService extends Service {
 
+    private static final String TAG = "PrimelisGuard";
     private static final String CHANNEL = "primelis_guard";
-    private static final String STOCK_LAUNCHER = "com.tcl.cyberui";
+    private static final String RESTORE_AFTER_STANDBY = "restore_after_standby";
+    private static final long WAKE_DELAY_MS = 8000L;
     private static final long POLL_MS = 500L;
-    private static final long COOLDOWN_MS = 2000L;
+    private static long resumeTakeoverAt;
 
-    private Handler handler;
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private long lastQueryAt;
-    private long lastLaunchAt;
-    private boolean receiverRegistered;
+    private long nextLaunchAt;
 
-    /** 熄屏摘守护、亮屏放回（TCL 待机唤不醒的规避）。 */
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
         @Override
-        public void onReceive(Context c, Intent i) {
-            String a = i == null ? "" : i.getAction();
-            if (Intent.ACTION_SCREEN_OFF.equals(a)) {
-                setSelfInAccessibilityList(false);
-            } else if (Intent.ACTION_SCREEN_ON.equals(a)) {
-                setSelfInAccessibilityList(true);
+        public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                suspendGuard();
+            } else if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+                scheduleResume();
             }
         }
     };
 
-    public static void start(Context c) {
+    static void start(Context context) {
+        Intent intent = new Intent(context, GuardForegroundService.class);
         try {
-            Intent i = new Intent(c, GuardForegroundService.class);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                c.startForegroundService(i);
-            } else {
-                c.startService(i);
-            }
-        } catch (Exception ignored) { }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent);
+            else context.startService(intent);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "foreground guard start failed", e);
+        }
+    }
+
+    static boolean canTakeOver(Context context) {
+        return SystemClock.uptimeMillis() >= resumeTakeoverAt && Store.isInteractive(context)
+                && !Store.allowsStockHome(context);
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
+            NotificationChannel channel = new NotificationChannel(CHANNEL, "Primelis",
+                    NotificationManager.IMPORTANCE_MIN);
+            channel.setShowBadge(false);
+            manager.createNotificationChannel(channel);
+        }
+        Notification.Builder notification = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
+        startForeground(1, notification.setContentTitle("Primelis")
+                .setContentText("首页守护运行中")
+                .setSmallIcon(android.R.drawable.ic_menu_compass).setOngoing(true).build());
+
+        IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        registerReceiver(screenReceiver, filter);
+        lastQueryAt = System.currentTimeMillis();
+        if (Store.isInteractive(this)) {
+            if (Store.guard(this).getBoolean(RESTORE_AFTER_STANDBY, false)) scheduleResume();
+            else handler.post(poll);
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        try {
-            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
-                NotificationChannel ch = new NotificationChannel(CHANNEL, "Primelis",
-                        NotificationManager.IMPORTANCE_MIN);
-                ch.setShowBadge(false);
-                nm.createNotificationChannel(ch);
-            }
-            Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    ? new Notification.Builder(this, CHANNEL)
-                    : new Notification.Builder(this);
-            b.setContentTitle("Primelis")
-                    .setContentText("首页守护运行中")
-                    .setSmallIcon(android.R.drawable.ic_menu_compass)
-                    .setOngoing(true);
-            startForeground(1, b.build());
-        } catch (Exception ignored) { }
-
-        if (!receiverRegistered) {
-            try {
-                IntentFilter f = new IntentFilter();
-                f.addAction(Intent.ACTION_SCREEN_OFF);
-                f.addAction(Intent.ACTION_SCREEN_ON);
-                registerReceiver(screenReceiver, f);
-                receiverRegistered = true;
-            } catch (Throwable ignored) { }
-        }
-
-        if (handler == null) {
-            handler = new Handler(Looper.getMainLooper());
-            lastQueryAt = System.currentTimeMillis();
-            handler.post(poll);
-        }
+        if (!Store.isInteractive(this)) suspendGuard();
         return START_STICKY;
     }
 
-    /** 把本应用的「开机守护」加进 / 摘出 enabled_accessibility_services。 */
-    private void setSelfInAccessibilityList(boolean add) {
-        setSelfInList(this, add);
+    private void suspendGuard() {
+        handler.removeCallbacks(resumeGuard);
+        handler.removeCallbacks(poll);
+        resumeTakeoverAt = Long.MAX_VALUE;
+        lastQueryAt = System.currentTimeMillis();
+        Log.i(TAG, "screen off; takeover paused");
+        // The guard must be able to restore itself after wake before it leaves the list.
+        if (checkCallingOrSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
+                != PackageManager.PERMISSION_GRANTED) return;
+        try {
+            ComponentName self = new ComponentName(this, BootGuardService.class);
+            List<String> enabled = enabledServices();
+            if (!removeSelf(enabled, self)) return;
+            if (!Store.guard(this).edit().putBoolean(RESTORE_AFTER_STANDBY, true).commit()) return;
+            BootGuardService guard = BootGuardService.connected;
+            if (guard != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                guard.disableSelf();
+                Log.i(TAG, "standby: requested accessibility disableSelf");
+            } else if (writeServices(enabled)) {
+                Log.i(TAG, "standby: removed Primelis from enabled services");
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "could not suspend accessibility", e);
+        }
     }
 
-    /** 静态版：守护服务收到电源键时也要能调（在睡下去之前就摘掉）。 */
-    static void setSelfInList(android.content.Context ctx, boolean add) {
+    private void scheduleResume() {
+        resumeTakeoverAt = SystemClock.uptimeMillis() + WAKE_DELAY_MS;
+        nextLaunchAt = 0;
+        handler.removeCallbacks(poll);
+        handler.removeCallbacks(resumeGuard);
+        handler.post(poll);
+        handler.postDelayed(resumeGuard, WAKE_DELAY_MS);
+        Log.i(TAG, "screen on; checking foreground now, accessibility resumes in 8 seconds");
+    }
 
-        try {
-            String self = ctx.getPackageName() + "/" + ctx.getPackageName() + ".BootGuardService";
-            String cur = android.provider.Settings.Secure.getString(
-                    ctx.getContentResolver(), "enabled_accessibility_services");
-            if (cur == null) cur = "";
-
-            StringBuilder keep = new StringBuilder();
-            for (String s : cur.split(":")) {
-                if (s.isEmpty() || s.equals(self)) continue;
-                if (keep.length() > 0) keep.append(":");
-                keep.append(s);
-            }
-            String next = add ? (keep.length() == 0 ? self : keep + ":" + self) : keep.toString();
-            if (next.equals(cur)) return;
-
-            android.provider.Settings.Secure.putString(ctx.getContentResolver(),
-                    "enabled_accessibility_services", next);
-            if (add) {
-                android.provider.Settings.Secure.putInt(ctx.getContentResolver(), "accessibility_enabled", 0);
-                android.provider.Settings.Secure.putInt(ctx.getContentResolver(), "accessibility_enabled", 1);
-            }
-            android.util.Log.e("PrimelisGuard", "standby guard " + (add ? "on" : "off"));
-        } catch (Throwable t) {
-            android.util.Log.e("PrimelisGuard", "standby guard failed: " + t);
+    private final Runnable resumeGuard = new Runnable() {
+        @Override
+        public void run() {
+            if (!Store.isInteractive(GuardForegroundService.this)) return;
+            resumeTakeoverAt = 0L;
+            restoreAccessibility();
         }
+    };
+
+    private void restoreAccessibility() {
+        SharedPreferences state = Store.guard(this);
+        if (!state.getBoolean(RESTORE_AFTER_STANDBY, false)) return;
+        try {
+            ComponentName self = new ComponentName(this, BootGuardService.class);
+            List<String> enabled = enabledServices();
+            if (!removeSelf(enabled, self)) {
+                enabled.add(self.flattenToString());
+                if (!writeServices(enabled)) return;
+                Log.i(TAG, "wake: restored Primelis to enabled services");
+            }
+            state.edit().remove(RESTORE_AFTER_STANDBY).apply();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "could not restore accessibility", e);
+        }
+    }
+
+    private List<String> enabledServices() {
+        String value = Settings.Secure.getString(getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        List<String> services = new ArrayList<>();
+        if (value != null) {
+            for (String entry : value.split(":")) {
+                if (!entry.isEmpty()) services.add(entry);
+            }
+        }
+        return services;
+    }
+
+    private static boolean removeSelf(List<String> enabled, ComponentName self) {
+        boolean found = false;
+        for (int index = enabled.size() - 1; index >= 0; index--) {
+            if (self.equals(ComponentName.unflattenFromString(enabled.get(index)))) {
+                enabled.remove(index);
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    private boolean writeServices(List<String> enabled) {
+        return Settings.Secure.putString(getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, android.text.TextUtils.join(":", enabled));
     }
 
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
             handler.postDelayed(this, POLL_MS);
-            try {
-                if (!interactive()) return;   // 待机时不拉起任何界面
-                long allowUntil = getSharedPreferences("guard", MODE_PRIVATE).getLong("allow_until", 0L);
-                if (System.currentTimeMillis() < allowUntil) {
-                    lastQueryAt = System.currentTimeMillis();
-                    return;
-                }
-                String front = frontPackage();
-                if (front == null) return;
-                long now = android.os.SystemClock.elapsedRealtime();
-                if (STOCK_LAUNCHER.equals(front) && now - lastLaunchAt > COOLDOWN_MS) {
-                    lastLaunchAt = now;
-                    Intent i = new Intent(GuardForegroundService.this, MainActivity.class);
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                    startActivity(i);
-                }
-            } catch (Throwable t) {
-                android.util.Log.e("PrimelisGuard", "poll error: " + t);
+            GuardForegroundService context = GuardForegroundService.this;
+            if (!Store.isUserUnlocked(context)) return;
+            if (BootGuardService.connected != null || !Store.isInteractive(context)
+                    || Store.allowsStockHome(context)) {
+                lastQueryAt = System.currentTimeMillis();
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            if (now >= nextLaunchAt && BootGuardService.STOCK_LAUNCHER.equals(recentForeground())) {
+                nextLaunchAt = now + 2000L;
+                String reason = now < resumeTakeoverAt
+                        ? "wake: usage stats saw TCL Home" : "usage stats saw TCL Home";
+                BootReceiver.openHome(context, reason);
             }
         }
     };
 
-    private boolean interactive() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-            return pm == null || pm.isInteractive();
-        } catch (Throwable t) {
-            return true;
-        }
-    }
-
-    /** 用 UsageStats 找最近进入前台的应用。 */
-    private String frontPackage() {
-        android.app.usage.UsageStatsManager usm =
-                (android.app.usage.UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
-        if (usm == null) return null;
+    private String recentForeground() {
+        UsageStatsManager stats = getSystemService(UsageStatsManager.class);
+        if (stats == null) return null;
         long now = System.currentTimeMillis();
-        android.app.usage.UsageEvents events;
+        long from = Math.max(0, Math.max(now - 4000L, Math.min(lastQueryAt, now) - 1500L));
+        lastQueryAt = now;
         try {
-            events = usm.queryEvents(Math.max(0, lastQueryAt - 1500), now);
-        } catch (Throwable t) {
-            lastQueryAt = now;
+            UsageEvents events = stats.queryEvents(from, now);
+            if (events == null) return null;
+            String front = null;
+            UsageEvents.Event event = new UsageEvents.Event();
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event);
+                int type = event.getEventType();
+                if (type == UsageEvents.Event.MOVE_TO_FOREGROUND) front = event.getPackageName();
+                else if (type == UsageEvents.Event.MOVE_TO_BACKGROUND
+                        && event.getPackageName().equals(front)) front = null;
+            }
+            return front;
+        } catch (RuntimeException e) {
             return null;
         }
-        lastQueryAt = now;
-        if (events == null) return null;
-        String last = null;
-        android.app.usage.UsageEvents.Event e = new android.app.usage.UsageEvents.Event();
-        while (events.hasNextEvent()) {
-            events.getNextEvent(e);
-            int type = e.getEventType();
-            if (type == android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND
-                    || (Build.VERSION.SDK_INT >= 29
-                        && type == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED)) {
-                last = e.getPackageName();
-            }
-        }
-        return last;
     }
 
     @Override
     public void onDestroy() {
-        try { if (receiverRegistered) unregisterReceiver(screenReceiver); } catch (Throwable ignored) { }
-        if (handler != null) handler.removeCallbacksAndMessages(null);
+        unregisterReceiver(screenReceiver);
+        handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 

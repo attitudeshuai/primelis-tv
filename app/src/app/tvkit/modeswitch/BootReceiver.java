@@ -7,60 +7,68 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.Log;
 
-/**
- * 开机广播：延后 12 秒把「模式切换」拉到前台。
- *
- * 为什么延后：TCL 开机时 Aerial 的无障碍守护会抢一次前台（它负责"开机进 Aerial"）。
- * 实测守护只在开机瞬间动作一次，之后手动启动选择页可稳定停留。
- * 所以这里先挂一个 12 秒后的定时广播，等守护做完再拉起来，避免被它顶掉。
- *
- * 为什么需要悬浮窗权限：Android 11 起后台启动 Activity 受限，
- * 拥有 SYSTEM_ALERT_WINDOW 的应用是例外：
- *   adb shell appops set app.tvkit.modeswitch SYSTEM_ALERT_WINDOW allow
- */
 public class BootReceiver extends BroadcastReceiver {
 
-    private static final String ACTION_LAUNCH = "app.tvkit.modeswitch.LAUNCH";
-    private static final long DELAY_MS = 1_500L;
-
-    /** 广播一到就拉起来：TCL 的桌面在 BOOT_COMPLETED 之后就出现，晚一步就多闪一秒。 */
-    private void launchNow(Context context) {
-        try {
-            Intent i = new Intent(context, MainActivity.class);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            context.startActivity(i);
-        } catch (Exception ignored) { }
-    }
+    private static final String TAG = "PrimelisBoot";
+    private static final String ACTION_RETRY = "app.tvkit.modeswitch.BOOT_RETRY";
+    private static final String LAST_SHOWN_BOOT = "last_shown_boot";
+    private static boolean shownInProcess;
 
     @Override
     public void onReceive(Context context, Intent intent) {
-        String action = intent == null ? "" : intent.getAction();
+        String action = intent.getAction();
+        boolean boot = Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(action)
+                || Intent.ACTION_BOOT_COMPLETED.equals(action);
+        if (!boot && !ACTION_RETRY.equals(action)) return;
+        if (boot) GuardForegroundService.start(context);
 
-        if (Intent.ACTION_BOOT_COMPLETED.equals(action)
-                || "android.intent.action.LOCKED_BOOT_COMPLETED".equals(action)) {
-            GuardForegroundService.start(context);
-            launchNow(context);
-        try {
-                Intent next = new Intent(context, BootReceiver.class).setAction(ACTION_LAUNCH);
-                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-                if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
-                PendingIntent pi = PendingIntent.getBroadcast(context, 0, next, flags);
-                AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
-                if (am != null) {
-                    am.set(AlarmManager.ELAPSED_REALTIME,
-                            SystemClock.elapsedRealtime() + DELAY_MS, pi);
-                }
-            } catch (Exception ignored) { }
+        int currentBoot = bootCount(context);
+        if (shownInProcess || (currentBoot >= 0 && currentBoot ==
+                Store.guard(context).getInt(LAST_SHOWN_BOOT, -1))) {
+            if (boot) Log.i(TAG, action + ": home already resumed this boot");
             return;
         }
+        if (!GuardForegroundService.canTakeOver(context)) return;
+        openHome(context, action);
+        if (boot) scheduleRetry(context);
+    }
 
-        if (!ACTION_LAUNCH.equals(action)) return;
-        GuardForegroundService.start(context);
+    static void noteHomeResumed(Context context) {
+        if (shownInProcess) return;
+        shownInProcess = true;
+        int currentBoot = bootCount(context);
+        if (currentBoot >= 0) {
+            Store.guard(context).edit().putInt(LAST_SHOWN_BOOT, currentBoot).apply();
+        }
+        Log.i(TAG, "home resumed; userUnlocked=" + Store.isUserUnlocked(context));
+    }
+
+    static void openHome(Context context, String reason) {
+        Intent home = new Intent(context, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         try {
-            Intent i = new Intent(context, MainActivity.class);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            context.startActivity(i);
-        } catch (Exception ignored) { }
+            Log.i(TAG, "requesting home: " + reason);
+            context.startActivity(home);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "home request failed: " + reason, e);
+        }
+    }
+
+    private static int bootCount(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return -1;
+        return Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+    }
+
+    private void scheduleRetry(Context context) {
+        AlarmManager alarms = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (alarms == null) return;
+        Intent retry = new Intent(context, BootReceiver.class).setAction(ACTION_RETRY);
+        int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0;
+        PendingIntent pending = PendingIntent.getBroadcast(context, 0, retry, flags);
+        alarms.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + 1500L, pending);
     }
 }

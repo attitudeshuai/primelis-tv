@@ -2,8 +2,11 @@ package app.tvkit.modeswitch;
 
 import android.app.Activity;
 import android.animation.ValueAnimator;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -27,11 +30,12 @@ import android.view.TextureView;
 import android.view.Surface;
 import android.media.MediaPlayer;
 import android.os.Bundle;
-import android.os.SystemClock;
 import android.os.Handler;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -50,9 +54,7 @@ import java.util.Locale;
 /**
  * 开机入口 / 模式选择器 —— Apple TV 风格，支持自定义背景图。
  *
- * TCL 固件的 boot_app_componentname 属于私有系统设置，只有系统 UID 能写；所以本应用
- * 自己当开机目标：开机先问「看什么」，记住上次选择，下次开机倒计时自动进入。
- * 开机目标：run-boot.cmd -TvIp <电视IP> -Target modeswitch
+ * 开机先问「看什么」，记住上次选择，下次开机倒计时自动进入。
  */
 public class MainActivity extends Activity {
 
@@ -81,25 +83,18 @@ public class MainActivity extends Activity {
     private int remain;
     private String autoMode;
     private boolean autoFired;
-    private boolean guardDeadHinted;
-    private boolean launchingOther;
-    private boolean retryingReturn;
-    private boolean screenOff;
-    private final android.content.BroadcastReceiver screenReceiver = new android.content.BroadcastReceiver() {
+    private boolean homeReady;
+    private boolean resumed;
+    private boolean waitingForUnlock;
+    private Runnable pendingHomeAction;
+    private FrameLayout backgroundLayer;
+    private LinearLayout defaultModeBar;
+    private final BroadcastReceiver unlockReceiver = new BroadcastReceiver() {
         @Override
-        public void onReceive(android.content.Context c, Intent i) {
-            String a = i == null ? "" : i.getAction();
-            if (Intent.ACTION_SCREEN_OFF.equals(a)) {
-                screenOff = true;
-                retryingReturn = false;
-                if (handler != null) handler.removeCallbacks(returnStep);
-            } else if (Intent.ACTION_SCREEN_ON.equals(a)) {
-                screenOff = false;
-            }
+        public void onReceive(Context context, Intent intent) {
+            initializeWhenUnlocked();
         }
     };
-    private int returnTries;
-    private long lastSelfReturnAt;
     private boolean focusInitialized;
     private TextureView videoSurface;
     private MediaPlayer videoPlayer;
@@ -118,30 +113,42 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        try {
-            android.content.IntentFilter sf = new android.content.IntentFilter();
-            sf.addAction(Intent.ACTION_SCREEN_OFF);
-            sf.addAction(Intent.ACTION_SCREEN_ON);
-            registerReceiver(screenReceiver, sf);
-        } catch (Exception ignored) { }
-        askStoragePermission();
-        Builtins.warmUp(this);
-        ensureGuardEnabled();
-        GuardForegroundService.start(this);
         buildUi();
+        if (!Store.isUserUnlocked(this)) {
+            registerReceiver(unlockReceiver, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
+            waitingForUnlock = true;
+        }
+        initializeWhenUnlocked();
+        GuardForegroundService.start(this);
+    }
+
+    private void initializeWhenUnlocked() {
+        if (homeReady || !Store.isUserUnlocked(this)) return;
+        stopWaitingForUnlock();
+        homeReady = true;
+        Builtins.warmUp(getApplicationContext());
         applyBackgroundFromIntent(getIntent());
         applyDefaultModeFromIntent(getIntent());
+        refreshBackground();
+        rebuildSegments(defaultModeBar);
+        Log.i("PrimelisBoot", "home settings ready");
+        if (pendingHomeAction == null) askStoragePermission();
+        if (resumed) resumeHome();
+    }
+
+    private void stopWaitingForUnlock() {
+        if (waitingForUnlock) {
+            unregisterReceiver(unlockReceiver);
+            waitingForUnlock = false;
+        }
     }
 
     private void buildUi() {
-        boolean videoMode = "video".equals(prefs().getString(KEY_BG_TYPE, "image")) && videoFile().exists();
-        Bitmap wall = videoMode ? null : loadWallpaper();
-
         FrameLayout root = new FrameLayout(this);
         root.setClipChildren(false);
-        if (!startVideoBackground(root)) {
-            root.addView(new PhotoBackground(this, wall), new FrameLayout.LayoutParams(-1, -1));
-        }
+        backgroundLayer = new FrameLayout(this);
+        backgroundLayer.addView(new PhotoBackground(this, null), new FrameLayout.LayoutParams(-1, -1));
+        root.addView(backgroundLayer, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout col = new LinearLayout(this);
         col.setClipChildren(false);
@@ -161,15 +168,15 @@ public class MainActivity extends Activity {
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         col.addView(title, margin(0, dp(36), 0, 0));
 
-        status = text("", 17, INK_DIM, false);
+        status = text("正在完成开机…", 17, INK_DIM, false);
         col.addView(status, margin(0, dp(8), 0, dp(28)));
 
         LinearLayout cards = new LinearLayout(this);
         cards.setOrientation(LinearLayout.HORIZONTAL);
         cards.setClipChildren(false);
-        firstCard = card(wall, 0xFF3DDC97, iconPlay(), "直播 · 央视 / 卫视",
+        firstCard = card(0xFF3DDC97, iconPlay(), "直播 · 央视 / 卫视",
                 "SwiftTV · 遥控器上下换台", MODE_SWIFTTV);
-        View desk = card(wall, 0xFF4C7DFF, iconGrid(), "Primelis - TV",
+        View desk = card(0xFF4C7DFF, iconGrid(), "Primelis - TV",
                 "你的应用 · 自己排序", MODE_AERIAL);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(282), 1f);
         lp.rightMargin = dp(24);
@@ -183,7 +190,8 @@ public class MainActivity extends Activity {
         segRow.setClipChildren(false);
         segRow.setClipToPadding(false);
         segRow.addView(text("开机默认", 15, 0x66F6F8FB, false), margin(0, 0, dp(20), 0));
-        segRow.addView(segmented());
+        defaultModeBar = segmented();
+        segRow.addView(defaultModeBar);
         col.addView(segRow, margin(0, dp(34), 0, 0));
 
         col.addView(text("按任意键停留 · 设了默认则倒计时结束自动进入", 13, 0x40F6F8FB, false),
@@ -228,17 +236,25 @@ public class MainActivity extends Activity {
         root.addView(tools, tLp);
 
         setContentView(root);
+        root.getViewTreeObserver().addOnDrawListener(new ViewTreeObserver.OnDrawListener() {
+            private boolean reported;
+
+            @Override
+            public void onDraw() {
+                if (reported) return;
+                reported = true;
+                Log.i("PrimelisBoot", "home layout first draw; userUnlocked=" + homeReady);
+                root.post(() -> root.getViewTreeObserver().removeOnDrawListener(this));
+            }
+        });
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        launchingOther = false;
-        retryingReturn = false;
-        handler.removeCallbacks(returnStep);
-        resumeVideo();
+        BootReceiver.noteHomeResumed(this);
+        resumed = true;
         handler.post(clockTick);
-        scheduleAuto();
         if (!focusInitialized && firstCard != null) {
             focusInitialized = true;
             firstCard.post(new Runnable() {
@@ -248,90 +264,49 @@ public class MainActivity extends Activity {
                 }
             });
         }
+        if (homeReady) resumeHome();
+    }
+
+    private void resumeHome() {
+        resumeVideo();
+        Runnable action = pendingHomeAction;
+        pendingHomeAction = null;
+        if (action != null) {
+            status.setText("已暂停自动进入 · 请选择");
+            action.run();
+        } else {
+            scheduleAuto();
+        }
+    }
+
+    private void runWhenHomeReady(Runnable action) {
+        if (homeReady) {
+            action.run();
+        } else {
+            pendingHomeAction = action;
+            status.setText("正在完成开机，稍后打开…");
+        }
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        resumed = false;
         pauseVideo();
         handler.removeCallbacksAndMessages(null);
-        startReturnRetry();
-    }
-    /** 被压到后台时（多半是按了主页键）：连续几次把自己拉回前台，回到前台就停。 */
-    private void startReturnRetry() {
-        if (launchingOther) return;
-        if (System.currentTimeMillis() < prefs().getLong("allow_until", 0L)) return;
-        try {
-            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
-            if (pm != null && !pm.isInteractive()) return;
-        } catch (Exception ignored) { }
-        retryingReturn = true;
-        returnTries = 0;
-        handler.post(returnStep);
     }
 
-    private final Runnable returnStep = new Runnable() {
-        @Override
-        public void run() {
-            if (!retryingReturn) return;
-            if (returnTries++ >= 20) { retryingReturn = false; return; }
-            try {
-                // 先把任务挪到最前（比 startActivity 更直接），再补一个 startActivity
-                android.app.ActivityManager am =
-                        (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
-                if (am != null) am.moveTaskToFront(getTaskId(), 0);
-            } catch (Exception ignored) { }
-            try {
-                Intent self = new Intent(MainActivity.this, MainActivity.class);
-                self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
-                        | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-                startActivity(self);
-            } catch (Exception ignored) { }
-            handler.postDelayed(this, 350);
-        }
-    };
     @Override
-    protected void onUserLeaveHint() {
-        // 按主页键会先走这里（比 onStop 早），尽快把自己拉回来
-        super.onUserLeaveHint();
-        if (launchingOther) return;
-        if (System.currentTimeMillis() < prefs().getLong("allow_until", 0L)) return;
-        final Intent self = new Intent(this, MainActivity.class);
-        self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                try { startActivity(self); } catch (Exception ignored) { }
-            }
-        }, 120);
-    }
-    @Override
-    protected void onStop() {
-        super.onStop();
-        boolean allowStock = System.currentTimeMillis() < prefs().getLong("allow_until", 0L);
-        if (launchingOther || allowStock || isFinishing()) return;
-        try {
-            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
-            if (pm != null && !pm.isInteractive()) return;
-        } catch (Exception ignored) { }
-        long now = SystemClock.elapsedRealtime();
-        if (now - lastSelfReturnAt < 400) return;
-        lastSelfReturnAt = now;
-        final Intent self = new Intent(this, MainActivity.class);
-        self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                try { startActivity(self); } catch (Exception ignored) { }
-            }
-        }, 250);
+    protected void onDestroy() {
+        stopWaitingForUnlock();
+        super.onDestroy();
     }
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         // 选择页按菜单键 = 更换背景（遥控器上比挪到右下角按钮快）
         if (event.getAction() == KeyEvent.ACTION_UP && event.getKeyCode() == KeyEvent.KEYCODE_MENU) {
-            pickWallpaper();
+            runWhenHomeReady(this::pickWallpaper);
             return true;
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN && autoMode != null && !autoFired) {
@@ -364,7 +339,6 @@ public class MainActivity extends Activity {
         intent.removeExtra("default_mode");
         setIntent(intent);
         toast("开机默认：" + name(mode));
-        buildUi();
     }
 
     /** 抽首帧存成海报，开机先显示它，避免黑屏等解码。 */
@@ -414,9 +388,16 @@ public class MainActivity extends Activity {
             intent.removeExtra("bg_video");
             intent.removeExtra("bg_image");
             setIntent(intent);
-            buildUi();
         } catch (Exception e) {
             toast("设置失败：" + e.getClass().getSimpleName());
+        }
+    }
+
+    private void refreshBackground() {
+        if (startVideoBackground(backgroundLayer)) return;
+        Bitmap wallpaper = loadWallpaper();
+        if (wallpaper != null) {
+            backgroundLayer.addView(new PhotoBackground(this, wallpaper), new FrameLayout.LayoutParams(-1, -1));
         }
     }
 
@@ -557,19 +538,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 去 TCL 桌面，并让守护在 10 分钟内不要把我们拉回来。 */
-    /**
-     * 每次装新版本，系统会把无障碍服务从 enabled_accessibility_services 里删掉。
-     * 有 WRITE_SECURE_SETTINGS（用 adb 授过一次）时自己加回去；没有就安静跳过。
-     */
-    /**
-     * 每次装新版本，系统会把无障碍服务从启用列表里删掉、并标记成 crashed；
-     * crashed 状态下 AMS 不会自动重绑，只有重启能清。
-     * 这里做三件事：① 组件停用再启用（尝试清掉 crashed）② 把服务写回启用列表
-     * ③ accessibility_enabled 关一下再开，逼系统重新扫描。
-     */
-    /** 守护死了（装新版/被系统杀）就做一次修复；活着什么都不动，避免把好状态弄坏。 */
-    /** 守护死了（装新版/被系统杀）就后台修一次；活着什么都不动，避免把好状态弄坏。 */
     /** 重装后系统会收回存储权限，图库就只剩内置主题；没有就主动要一次。 */
     private void askStoragePermission() {
         try {
@@ -580,28 +548,8 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignored) { }
     }
-    private void ensureGuardEnabled() {
-        try {
-            if (BootGuardService.alive) return;
-            if (!guardDeadHinted) {
-                guardDeadHinted = true;
-                toast("守护未运行：重启电视即可恢复（约 10 秒）");
-            }
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        BootGuardService.repair(MainActivity.this);
-                        android.util.Log.e("PrimelisRepair", "repair done, alive=" + BootGuardService.alive);
-                    } catch (Throwable t) {
-                        android.util.Log.e("PrimelisRepair", "repair failed: " + t);
-                    }
-                }
-            }).start();
-        } catch (Throwable ignored) { }
-    }
     private void openStockLauncher() {
-        getSharedPreferences("guard", MODE_PRIVATE).edit()
+        Store.guard(this).edit()
                 .putLong("allow_until", System.currentTimeMillis() + 10 * 60 * 1000L).apply();
         try {
             Intent i = new Intent(Intent.ACTION_MAIN);
@@ -612,17 +560,15 @@ public class MainActivity extends Activity {
             toast("没有可用的系统桌面");
         }
     }
-    /** 显示守护是否在跑。这台 TCL 没有无障碍设置页，失效时只能重启电视恢复。 */
     private void showGuardStatus() {
-        if (BootGuardService.alive) {
-            toast("守护运行中：开机/主页键都会回到这里");
+        if (BootGuardService.connected != null) {
+            toast("无障碍守护运行中");
         } else {
-            toast("守护已停止：重启电视即可恢复（约 10 秒）");
+            toast("无障碍守护未连接 · 亮屏后请稍等");
         }
     }
     private void pickWallpaper() {
         // 电视固件基本没有系统文档选择器，直接用内置图库（PickerActivity）
-        launchingOther = true;   // 自己开的子页面，别当成"被切走"
         try {
             startActivityForResult(new Intent(this, PickerActivity.class), REQ_PICK);
         } catch (Exception e) {
@@ -755,7 +701,7 @@ public class MainActivity extends Activity {
         return lp;
     }
 
-    private View card(Bitmap wall, int accent, View icon, String title, String subtitle, final String mode) {
+    private View card(int accent, View icon, String title, String subtitle, final String mode) {
         // 两层：外层 slot 只负责画焦点框（不随卡片缩放），内层 cardBox 才是会放大的卡片
         final RingSlot slot = new RingSlot(this, dp(30), dp(2), 1.03f, dp(6));
         slot.setFocusable(true);
@@ -793,7 +739,7 @@ public class MainActivity extends Activity {
         slot.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                launch(mode);
+                runWhenHomeReady(() -> launch(mode));
             }
         });
         return slot;
@@ -813,7 +759,7 @@ public class MainActivity extends Activity {
                         .setDuration(140).start();
             }
         });
-        v.setOnClickListener(click);
+        v.setOnClickListener(view -> runWhenHomeReady(() -> click.onClick(view)));
         return v;
     }
 
@@ -838,20 +784,18 @@ public class MainActivity extends Activity {
 
         String[] labels = {"每次询问", "长辈", "年轻人"};
         String[] modes = {MODE_ASK, MODE_SWIFTTV, MODE_AERIAL};
-        String current = prefs().getString(KEY_DEFAULT, MODE_ASK);
         for (int i = 0; i < labels.length; i++) {
             final String mode = modes[i];
-            final boolean selected = current.equals(mode);
-            final TextView item = text(labels[i], 16, selected ? 0xFF0B0F14 : INK_DIM, false);
+            final TextView item = text(labels[i], 16, INK_DIM, false);
             item.setGravity(Gravity.CENTER);
             item.setPadding(dp(32), dp(14), dp(32), dp(14));
             item.setFocusable(true);
             item.setFocusableInTouchMode(true);
-            item.setBackground(segmentBackground(selected, false));
+            item.setBackground(segmentBackground(false, false));
             item.setOnFocusChangeListener(new View.OnFocusChangeListener() {
                 @Override
                 public void onFocusChange(View v, boolean hasFocus) {
-                    boolean sel = prefs().getString(KEY_DEFAULT, MODE_ASK).equals(mode);
+                    boolean sel = homeReady && prefs().getString(KEY_DEFAULT, MODE_ASK).equals(mode);
                     v.setBackground(segmentBackground(sel, hasFocus));
                     v.animate().scaleX(hasFocus ? 1.075f : 1f).scaleY(hasFocus ? 1.075f : 1f)
                             .setDuration(130).start();
@@ -860,9 +804,11 @@ public class MainActivity extends Activity {
             item.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    prefs().edit().putString(KEY_DEFAULT, mode).apply();
-                    rebuildSegments(bar);
-                    scheduleAuto();
+                    runWhenHomeReady(() -> {
+                        prefs().edit().putString(KEY_DEFAULT, mode).apply();
+                        rebuildSegments(bar);
+                        scheduleAuto();
+                    });
                 }
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
@@ -1144,9 +1090,7 @@ public class MainActivity extends Activity {
     }
 
     private void launch(String mode) {
-        launchingOther = true;
         if (MODE_AERIAL.equals(mode)) {
-            launchingOther = true;
             startActivity(new Intent(this, XiaoYangActivity.class));
             return;
         }

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.tvkit.modeswitch"
-    android:versionCode="9"
-    android:versionName="1.8">
+    android:versionCode="96"
+    android:versionName="1.9.1">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="33" />
 
@@ -47,6 +47,7 @@
         <activity
             android:name=".MainActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout"
+            android:directBootAware="true"
             android:exported="true"
             android:screenOrientation="landscape">
             <intent-filter>
@@ -62,6 +63,7 @@
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout" />
         <service
             android:name=".GuardForegroundService"
+            android:directBootAware="true"
             android:exported="false" />
         <service
             android:name=".BootGuardService"
@@ -79,7 +81,7 @@
         <receiver
             android:name=".BootReceiver"
             android:directBootAware="true"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
