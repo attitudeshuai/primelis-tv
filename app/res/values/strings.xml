@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="boot_guard_desc">开机后自动进入「模式切换」选择页。只识别前台应用包名，不读取屏幕内容。</string>
+</resources>

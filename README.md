@@ -167,6 +167,42 @@ AMS 只认 shell 或系统设置界面的改动，而这台 TCL 固件**没有�
 - 开机瞬间 TCL 桌面会闪 1~3 次，守护会抢回来，最终停在 Primelis
 - 选择主题页首次打开需要 1~2 秒（缩略图异步生成）
 
+
+## 从源码构建
+
+仓库带完整源码（`app/`），不依赖 Gradle，用 Android SDK 命令行直接编：
+
+```powershell
+cd app
+.\build2.ps1              # 输出 out\Primelis-TV.apk
+```
+
+需要 JDK 17 + Android SDK（build-tools + platforms）。脚本会自动找 `$env:ANDROID_HOME`
+或 `D:\charles\program\ai\util\.tools\sdk`，也可以用 `-SdkRoot` 指定。
+
+首次构建会自动生成签名用的 `keystore.jks`（不入库）。
+
+### 目录
+
+| 路径 | 内容 |
+| :--- | :--- |
+| `app/src/app/tvkit/modeswitch/` | 全部 Java 源码 |
+| `app/res/raw/` | 内置主题素材（3 段视频 + 6 张图，打包进 APK） |
+| `app/res/drawable/` | 图标与 banner（`tools/make_icon.py` 生成） |
+| `app/AndroidManifest.xml` | 权限、四大组件、无障碍服务声明 |
+| `app/build2.ps1` | aapt2 → javac → d8 → 签名 的完整流水线 |
+| `apk/` | 已构建好的安装包 |
+
+### 关键实现说明
+
+- **开机第一屏**：`BootReceiver` 收 `BOOT_COMPLETED`/`LOCKED_BOOT_COMPLETED` 拉起 `MainActivity`；
+  TCL 只给白名单应用投递开机广播，所以需要在「安全卫士 → 权限管理 → 应用自动启动」里打开自启动
+- **主页键接管**：`BootGuardService`（无障碍，250ms 轮询前台）+ `GuardForegroundService`（前台服务保活）双通道
+- **待机规避**（TCL MT5879 固件 bug，Aerial issue #371）：无障碍守护启用时电视唤不醒。
+  收到电源键、或 `ACTION_SCREEN_OFF` 时立刻把自己从 `enabled_accessibility_services` 摘掉，
+  `ACTION_SCREEN_ON` 时再加回并重新绑定
+- **选择主题**：`PickerActivity` 扫描 `Movies/Pictures/DCIM/Download` + 内置资源，缩略图异步生成
+
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。
