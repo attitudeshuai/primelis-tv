@@ -89,6 +89,50 @@ adb shell cmd deviceidle whitelist +app.tvkit.modeswitch
 桌面交互与「无障碍守护」思路参考了开源项目 [Aerial](https://github.com/pengchujin/aerial-tv)（MIT）。
 
 
+
+## 直播从哪来（重要）
+
+Primelis **本身不是播放器**。它的「直播 · 央视 / 卫视」只是一次跳转：
+
+```
+Primelis 首页 → 点「直播」→ 启动 SwiftTV（app.swifttv.player）→ 播放它订阅的 m3u 频道表
+```
+
+所以想让直播能用，需要两样东西：
+
+1. **SwiftTV**（第三方 IPTV 播放器，必须另行安装）
+2. **一份频道表**（m3u / m3u8），SwiftTV 不内置频道
+
+### 1. SwiftTV
+
+- 包名 `app.swifttv.player`，我们实机验证的版本是 **0.4.4**
+- 工具包内自带安装包：`tv-live-kit/assets/SwiftTV-0.4.4.apk`（本仓库不分发第三方 APK，请从作者渠道获取）
+- 装好后它会成为 Primelis 的直播后端，Primelis 只负责"开机把你送到它的直播画面"
+
+### 2. 频道表（m3u）
+
+本仓库附带一份实机可用的频道表：[playlist/cctv-weishi-ipv4.m3u](playlist/cctv-weishi-ipv4.m3u)
+（3239 行，央视 + 卫视多线路，IPv4）
+
+更多频道表可以看社区整理的合集：
+
+- **[youhunwl/TVAPP](https://github.com/youhunwl/TVAPP)** —— 里面有一个「直播源」章节，收集了多套可用的 m3u 订阅地址（含游魂直播源等），也有各类电视直播 App 的下载入口
+- 该项目主要面向 TVBox / 影视仓一类的壳，同时把这些源整理成可直接粘贴的链接
+
+### 怎么导入
+
+**方式一：工具包脚本（推荐，不用遥控器打字）**
+
+```bat
+run-push.cmd -TvIp 192.168.112.52 -Url assets\cctv-weishi-ipv4.m3u
+```
+
+脚本会用 SwiftTV 的 `swifttv_push_b64` ADB intent 把整份频道表直接灌进去。
+
+**方式二：SwiftTV 里粘贴**
+
+打开 SwiftTV → 找到「订阅 / 频道列表」入口 → 粘贴 m3u 地址（本机文件或 http 链接均可）。
+
 ## 遥控器操作
 
 | 位置 | 操作 | 作用 |
