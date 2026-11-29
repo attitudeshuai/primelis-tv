@@ -31,6 +31,7 @@ public class GuardForegroundService extends Service {
     private static final String CHANNEL = "primelis_guard";
     private static final String RESTORE_AFTER_STANDBY = "restore_after_standby";
     private static final long WAKE_DELAY_MS = 8000L;
+    private static final long WAKE_COVER_TIMEOUT_MS = 2500L;
     private static final long POLL_MS = 500L;
     private static long resumeTakeoverAt;
 
@@ -43,6 +44,11 @@ public class GuardForegroundService extends Service {
         public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
                 suspendGuard();
+                if (StandbyCover.isSupported(context) && homeWasVisibleAtSleep()) {
+                    StandbyCover.show(GuardForegroundService.this);
+                } else {
+                    StandbyCover.hide();
+                }
             } else if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
                 scheduleResume();
             }
@@ -99,6 +105,7 @@ public class GuardForegroundService extends Service {
     private void suspendGuard() {
         handler.removeCallbacks(resumeGuard);
         handler.removeCallbacks(poll);
+        handler.removeCallbacks(releaseCover);
         resumeTakeoverAt = Long.MAX_VALUE;
         lastQueryAt = System.currentTimeMillis();
         Log.i(TAG, "screen off; takeover paused");
@@ -129,8 +136,13 @@ public class GuardForegroundService extends Service {
         handler.removeCallbacks(resumeGuard);
         handler.post(poll);
         handler.postDelayed(resumeGuard, WAKE_DELAY_MS);
+        handler.removeCallbacks(releaseCover);
+        handler.postDelayed(releaseCover, WAKE_COVER_TIMEOUT_MS);
+        StandbyCover.releaseWhenHomeDraws();
         Log.i(TAG, "screen on; checking foreground now, accessibility resumes in 8 seconds");
     }
+
+    private final Runnable releaseCover = StandbyCover::hide;
 
     private final Runnable resumeGuard = new Runnable() {
         @Override
@@ -208,13 +220,11 @@ public class GuardForegroundService extends Service {
     };
 
     private String recentForeground() {
-        UsageStatsManager stats = getSystemService(UsageStatsManager.class);
-        if (stats == null) return null;
         long now = System.currentTimeMillis();
         long from = Math.max(0, Math.max(now - 4000L, Math.min(lastQueryAt, now) - 1500L));
         lastQueryAt = now;
         try {
-            UsageEvents events = stats.queryEvents(from, now);
+            UsageEvents events = queryUsageEvents(from, now);
             if (events == null) return null;
             String front = null;
             UsageEvents.Event event = new UsageEvents.Event();
@@ -231,10 +241,38 @@ public class GuardForegroundService extends Service {
         }
     }
 
+    private boolean homeWasVisibleAtSleep() {
+        long now = System.currentTimeMillis();
+        try {
+            UsageEvents events = queryUsageEvents(now - 4000L, now);
+            if (events == null) return false;
+            UsageEvents.Event event = new UsageEvents.Event();
+            boolean homeWasLast = false;
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event);
+                int type = event.getEventType();
+                if (type == UsageEvents.Event.MOVE_TO_FOREGROUND
+                        || type == UsageEvents.Event.MOVE_TO_BACKGROUND) {
+                    homeWasLast = getPackageName().equals(event.getPackageName())
+                            && MainActivity.class.getName().equals(event.getClassName());
+                }
+            }
+            return homeWasLast;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private UsageEvents queryUsageEvents(long from, long to) {
+        UsageStatsManager stats = getSystemService(UsageStatsManager.class);
+        return stats == null ? null : stats.queryEvents(from, to);
+    }
+
     @Override
     public void onDestroy() {
         unregisterReceiver(screenReceiver);
         handler.removeCallbacksAndMessages(null);
+        StandbyCover.hide();
         super.onDestroy();
     }
 

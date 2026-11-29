@@ -236,6 +236,7 @@ public class MainActivity extends Activity {
         root.addView(tools, tLp);
 
         setContentView(root);
+        StandbyCover.rememberHome(root);
         root.getViewTreeObserver().addOnDrawListener(new ViewTreeObserver.OnDrawListener() {
             private boolean reported;
 
@@ -294,6 +295,12 @@ public class MainActivity extends Activity {
         resumed = false;
         pauseVideo();
         handler.removeCallbacksAndMessages(null);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && Store.isInteractive(this)) StandbyCover.releaseWhenHomeDraws();
     }
 
     @Override

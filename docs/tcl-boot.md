@@ -50,6 +50,12 @@
 
 同日，v1.9.1 真机短待机复测，从物理电源唤醒到 Primelis 回前台约 1.6 秒，TCL 桌面在前台约 1.2 秒。Primelis 的无障碍服务在亮屏约 8 秒后重新绑定。
 
+真机日志显示，TCL 在待机唤醒时走的是 `startStrApp: boot_launcher,forceStartHome`，由系统在发出 `SCREEN_ON` 之前启动 `com.tcl.cyberui`。v1.9.2 在这台 Android 11 MT5879 上增加了一个视觉过渡。从 Primelis 首页进入待机时，应用把当前首页静帧放到浮窗，唤醒后由恢复焦点的首页接手。浮窗只在 Primelis 是固件的开机目标且拥有悬浮窗权限时启用，亮屏后超时也会撤掉。切换到其他应用后待机，沿用正常的唤醒流程。
+
+测试时先停在 Primelis 首页，再用遥控器待机并唤醒。日志中应在待机后看到 `standby cover attached`，唤醒时仍会出现 TCL 桌面的系统启动事件，Primelis 恢复焦点后应看到 `standby cover removed`。可用外部录像核对屏幕是否直接从启动画面过渡至 Primelis。
+
+v1.9.2 真机短待机日志中，静帧在亮屏前约 3.1 秒挂上，在 Primelis 恢复前台后撤掉。一次电源键正常唤醒。另一次重启的首个前台仍是 Primelis。
+
 ## 恢复原开机目标
 
 把 `boot_app_mode` 和 `boot_app_componentname` 分别写回第二步记录的原值。原值显示为 `null` 的项用 `adb shell settings delete system <设置名>` 删除。需要完全停用 Primelis 的主页接管时，在亮屏且守护恢复后只移除它自己的无障碍服务条目，并撤销用量统计兜底（若已启用）。
