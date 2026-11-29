@@ -26,9 +26,6 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
-import android.view.TextureView;
-import android.view.Surface;
-import android.media.MediaPlayer;
 import android.os.Bundle;
 import android.os.Handler;
 import android.util.Log;
@@ -37,7 +34,6 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -96,8 +92,7 @@ public class MainActivity extends Activity {
         }
     };
     private boolean focusInitialized;
-    private TextureView videoSurface;
-    private MediaPlayer videoPlayer;
+    private VideoWallpaper videoWallpaper;
     private View firstCard;
 
     private final Runnable clockTick = new Runnable() {
@@ -269,7 +264,7 @@ public class MainActivity extends Activity {
     }
 
     private void resumeHome() {
-        resumeVideo();
+        if (videoWallpaper != null) videoWallpaper.setPlaying(true);
         Runnable action = pendingHomeAction;
         pendingHomeAction = null;
         if (action != null) {
@@ -293,7 +288,7 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         resumed = false;
-        pauseVideo();
+        if (videoWallpaper != null) videoWallpaper.setPlaying(false);
         handler.removeCallbacksAndMessages(null);
     }
 
@@ -348,25 +343,6 @@ public class MainActivity extends Activity {
         toast("开机默认：" + name(mode));
     }
 
-    /** 抽首帧存成海报，开机先显示它，避免黑屏等解码。 */
-    private void savePoster(File video) {
-        try {
-            android.media.MediaMetadataRetriever r = new android.media.MediaMetadataRetriever();
-            r.setDataSource(video.getAbsolutePath());
-            Bitmap b = r.getFrameAtTime(500000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-            r.release();
-            if (b == null) return;
-            int w = 1280;
-            int h = Math.max(1, Math.round(b.getHeight() * (w / (float) b.getWidth())));
-            Bitmap s = Bitmap.createScaledBitmap(b, w, h, true);
-            FileOutputStream out = new FileOutputStream(new File(getFilesDir(), "wallpaper_poster.jpg"));
-            s.compress(Bitmap.CompressFormat.JPEG, 88, out);
-            out.close();
-            if (s != b) s.recycle();
-            b.recycle();
-        } catch (Exception ignored) { }
-    }
-
     private void applyBackgroundFromIntent(Intent intent) {
         if (intent == null) return;
         boolean video = intent.hasExtra("bg_video");
@@ -388,7 +364,7 @@ public class MainActivity extends Activity {
             out.close();
             // 另一种类型清掉，避免两套背景打架
             new File(getFilesDir(), video ? "wallpaper.jpg" : "wallpaper.mp4").delete();
-            if (video) savePoster(dst);
+            if (video) VideoWallpaper.savePoster(dst);
             prefs().edit().putString(KEY_BG_TYPE, video ? "video" : "image").apply();
             toast(video ? "动态背景已设置" : "背景已设置");
             // 必须把 intent 里的参数清掉，否则 recreate() 会重新触发本方法 → 无限重建（黑屏）
@@ -413,117 +389,16 @@ public class MainActivity extends Activity {
         return new File(getFilesDir(), "wallpaper.mp4");
     }
 
-    /** 有视频就用 TextureView 铺满（等比裁切）+ 蒙版层；返回是否启用。 */
     private boolean startVideoBackground(FrameLayout root) {
         if (!"video".equals(prefs().getString(KEY_BG_TYPE, "image"))) return false;
         File f = videoFile();
         if (!f.exists()) return false;
-        try {
-            File poster = new File(getFilesDir(), "wallpaper_poster.jpg");
-            if (poster.exists()) {
-                ImageView pv = new ImageView(this);
-                pv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                pv.setImageBitmap(BitmapFactory.decodeFile(poster.getAbsolutePath()));
-                root.addView(pv, new FrameLayout.LayoutParams(-1, -1));
-            }
-            videoSurface = new TextureView(this);
-            root.addView(videoSurface, new FrameLayout.LayoutParams(-1, -1));
-            root.addView(new ScrimOverlay(this), new FrameLayout.LayoutParams(-1, -1));
-            videoSurface.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-                @Override
-                public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture st, int w, int h) {
-                    // 界面先出来，再启动解码器（开机时能明显快一截）
-                    videoSurface.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            playVideo();
-                        }
-                    }, 600);
-                }
-
-                @Override
-                public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture st, int w, int h) { }
-
-                @Override
-                public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture st) {
-                    releaseVideo();
-                    return true;
-                }
-
-                @Override
-                public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture st) { }
-            });
-            return true;
-        } catch (Exception e) {
-            videoSurface = null;
-            return false;
-        }
+        videoWallpaper = new VideoWallpaper(this, f, new PhotoBackground(this, null));
+        root.addView(videoWallpaper, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(new ScrimOverlay(this), new FrameLayout.LayoutParams(-1, -1));
+        return true;
     }
 
-    private void playVideo() {
-        File f = videoFile();
-        if (f == null || !f.exists() || videoSurface == null) return;
-        try {
-            releaseVideo();
-            videoPlayer = new MediaPlayer();
-            videoPlayer.setDataSource(f.getAbsolutePath());
-            videoPlayer.setSurface(new Surface(videoSurface.getSurfaceTexture()));
-            videoPlayer.setLooping(true);
-            videoPlayer.setVolume(0f, 0f);
-            videoPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                @Override
-                public void onPrepared(MediaPlayer mp) {
-                    fitVideo(videoSurface, mp.getVideoWidth(), mp.getVideoHeight());
-                    mp.start();
-                }
-            });
-            videoPlayer.setOnErrorListener(new MediaPlayer.OnErrorListener() {
-                @Override
-                public boolean onError(MediaPlayer mp, int what, int extra) {
-                    releaseVideo();
-                    return true;
-                }
-            });
-            videoPlayer.prepareAsync();
-        } catch (Exception e) {
-            releaseVideo();
-        }
-    }
-
-    private void pauseVideo() {
-        try {
-            if (videoPlayer != null && videoPlayer.isPlaying()) videoPlayer.pause();
-        } catch (Exception ignored) { }
-    }
-
-    private void resumeVideo() {
-        try {
-            if (videoPlayer != null) videoPlayer.start();
-        } catch (Exception ignored) { }
-    }
-
-    private void releaseVideo() {
-        try {
-            if (videoPlayer != null) {
-                videoPlayer.stop();
-                videoPlayer.release();
-            }
-        } catch (Exception ignored) {
-        } finally {
-            videoPlayer = null;
-        }
-    }
-
-    /** 等比放大到铺满屏幕（居中裁切）。 */
-    private void fitVideo(View vv, int vw, int vh) {
-        if (vw <= 0 || vh <= 0) return;
-        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        float scale = Math.max((float) dm.widthPixels / vw, (float) dm.heightPixels / vh);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                Math.round(vw * scale), Math.round(vh * scale));
-        lp.gravity = Gravity.CENTER;
-        vv.setLayoutParams(lp);
-    }
     private File wallpaperFile() {
         return new File(getFilesDir(), "wallpaper.jpg");
     }

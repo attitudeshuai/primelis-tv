@@ -552,7 +552,7 @@ public class PickerActivity extends Activity {
                         while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                         in.close();
                         out.close();
-                        makePoster(dst);
+                        VideoWallpaper.savePoster(dst);
                     } else {
                         Bitmap bmp = BitmapFactory.decodeFile(item.file.getAbsolutePath());
                         if (bmp == null) throw new Exception("decode");
@@ -585,25 +585,6 @@ public class PickerActivity extends Activity {
                 });
             }
         }).start();
-    }
-
-    /** 抽首帧存成海报，开机先显示它，避免黑屏等解码。 */
-    private void makePoster(File video) {
-        try {
-            MediaMetadataRetriever r = new MediaMetadataRetriever();
-            r.setDataSource(video.getAbsolutePath());
-            Bitmap b = r.getFrameAtTime(500000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-            r.release();
-            if (b == null) return;
-            int w = 1280;
-            int h = Math.max(1, Math.round(b.getHeight() * (w / (float) b.getWidth())));
-            Bitmap s = Bitmap.createScaledBitmap(b, w, h, true);
-            FileOutputStream out = new FileOutputStream(new File(getFilesDir(), "wallpaper_poster.jpg"));
-            s.compress(Bitmap.CompressFormat.JPEG, 88, out);
-            out.close();
-            if (s != b) s.recycle();
-            b.recycle();
-        } catch (Exception ignored) { }
     }
 
     private SharedPreferences prefs() {
