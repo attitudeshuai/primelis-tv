@@ -18,6 +18,7 @@ import java.lang.ref.WeakReference;
 final class StandbyCover {
     private static final String TAG = "PrimelisGuard";
     private static WeakReference<View> home = new WeakReference<>(null);
+    private static boolean homeWasVisible;
     private static WindowManager windows;
     private static ImageView cover;
 
@@ -27,7 +28,16 @@ final class StandbyCover {
         home = new WeakReference<>(view);
     }
 
-    static boolean isSupported(Context context) {
+    static void onHomeResumed() {
+        homeWasVisible = true;
+    }
+
+    static void onHomePaused(boolean interactive) {
+        // The display can turn off before the screen-off broadcast is dispatched.
+        if (interactive) homeWasVisible = false;
+    }
+
+    private static boolean isSupported(Context context) {
         if (Build.VERSION.SDK_INT != Build.VERSION_CODES.R || !"tcl_mt5879_cn".equals(Build.DEVICE)
                 || !Settings.canDrawOverlays(context)) return false;
         String target = Settings.System.getString(context.getContentResolver(),
@@ -36,7 +46,11 @@ final class StandbyCover {
                 .equals(ComponentName.unflattenFromString(target));
     }
 
-    static void show(Context context) {
+    static void onScreenOff(Context context) {
+        if (!homeWasVisible || !isSupported(context)) {
+            hide();
+            return;
+        }
         if (cover != null) return;
         View source = home.get();
         if (source == null || source.getWidth() < 2 || source.getHeight() < 2) return;

@@ -44,11 +44,7 @@ public class GuardForegroundService extends Service {
         public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
                 suspendGuard();
-                if (StandbyCover.isSupported(context) && homeWasVisibleAtSleep()) {
-                    StandbyCover.show(GuardForegroundService.this);
-                } else {
-                    StandbyCover.hide();
-                }
+                StandbyCover.onScreenOff(GuardForegroundService.this);
             } else if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
                 scheduleResume();
             }
@@ -238,28 +234,6 @@ public class GuardForegroundService extends Service {
             return front;
         } catch (RuntimeException e) {
             return null;
-        }
-    }
-
-    private boolean homeWasVisibleAtSleep() {
-        long now = System.currentTimeMillis();
-        try {
-            UsageEvents events = queryUsageEvents(now - 4000L, now);
-            if (events == null) return false;
-            UsageEvents.Event event = new UsageEvents.Event();
-            boolean homeWasLast = false;
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event);
-                int type = event.getEventType();
-                if (type == UsageEvents.Event.MOVE_TO_FOREGROUND
-                        || type == UsageEvents.Event.MOVE_TO_BACKGROUND) {
-                    homeWasLast = getPackageName().equals(event.getPackageName())
-                            && MainActivity.class.getName().equals(event.getClassName());
-                }
-            }
-            return homeWasLast;
-        } catch (RuntimeException ignored) {
-            return false;
         }
     }
 

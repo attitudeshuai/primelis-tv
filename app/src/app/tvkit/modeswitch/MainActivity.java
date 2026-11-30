@@ -79,6 +79,8 @@ public class MainActivity extends Activity {
     private int remain;
     private String autoMode;
     private boolean autoFired;
+    private static final String STATE_RETURNING_FROM_LIVE = "returning_from_live";
+    private boolean returningFromLive;
     private boolean homeReady;
     private boolean resumed;
     private boolean waitingForUnlock;
@@ -108,6 +110,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            returningFromLive = savedInstanceState.getBoolean(STATE_RETURNING_FROM_LIVE);
+        }
         buildUi();
         if (!Store.isUserUnlocked(this)) {
             registerReceiver(unlockReceiver, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
@@ -250,6 +255,7 @@ public class MainActivity extends Activity {
         super.onResume();
         BootReceiver.noteHomeResumed(this);
         resumed = true;
+        StandbyCover.onHomeResumed();
         handler.post(clockTick);
         if (!focusInitialized && firstCard != null) {
             focusInitialized = true;
@@ -271,7 +277,8 @@ public class MainActivity extends Activity {
             status.setText("已暂停自动进入 · 请选择");
             action.run();
         } else {
-            scheduleAuto();
+            scheduleAuto(returningFromLive);
+            returningFromLive = false;
         }
     }
 
@@ -288,6 +295,7 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         resumed = false;
+        StandbyCover.onHomePaused(Store.isInteractive(this));
         if (videoWallpaper != null) videoWallpaper.setPlaying(false);
         handler.removeCallbacksAndMessages(null);
     }
@@ -305,6 +313,17 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_RETURNING_FROM_LIVE, returningFromLive);
+    }
+
+    @Override
+    public void onBackPressed() {
+        // Stay on the chooser. Stock Home has its own explicit entry point.
+    }
+
+    @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         // 选择页按菜单键 = 更换背景（遥控器上比挪到右下角按钮快）
         if (event.getAction() == KeyEvent.ACTION_UP && event.getKeyCode() == KeyEvent.KEYCODE_MENU) {
@@ -312,9 +331,7 @@ public class MainActivity extends Activity {
             return true;
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN && autoMode != null && !autoFired) {
-            autoMode = null;
-            handler.removeCallbacksAndMessages(null);
-            if (status != null) status.setText("已暂停自动进入 · 请选择");
+            pauseAuto();
         }
         return super.dispatchKeyEvent(event);
     }
@@ -535,13 +552,23 @@ public class MainActivity extends Activity {
 
     // ---------- 倒计时 ----------
 
-    private void scheduleAuto() {
+    private void pauseAuto() {
+        autoMode = null;
+        handler.removeCallbacks(autoTick);
+        if (status != null) status.setText("已暂停自动进入 · 请选择");
+    }
+
+    private void scheduleAuto(boolean returningFromLive) {
         String def = prefs().getString(KEY_DEFAULT, MODE_ASK);
         autoFired = false;
         handler.removeCallbacks(autoTick);
         if (MODE_ASK.equals(def)) {
             autoMode = null;
             if (status != null) status.setText("没有设置默认 · 请选择");
+            return;
+        }
+        if (returningFromLive) {
+            pauseAuto();
             return;
         }
         autoMode = def;
@@ -689,7 +716,7 @@ public class MainActivity extends Activity {
                     runWhenHomeReady(() -> {
                         prefs().edit().putString(KEY_DEFAULT, mode).apply();
                         rebuildSegments(bar);
-                        scheduleAuto();
+                        scheduleAuto(false);
                     });
                 }
             });
@@ -994,7 +1021,7 @@ public class MainActivity extends Activity {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
             startActivity(i);
-            finish();
+            returningFromLive = true;
         } catch (Exception e) {
             toast("打不开：" + e.getClass().getSimpleName());
         }
