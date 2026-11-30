@@ -127,6 +127,10 @@ run-push.cmd -TvIp 192.168.112.52 -Url assets\cctv-weishi-ipv4.m3u
 
 打开 SwiftTV → 找到「订阅 / 频道列表」入口 → 粘贴 m3u 地址（本机文件或 http 链接均可）。
 
+## 电影和剧集点播
+
+推荐用 FongMi 影视电视版。已在雷鸟 MT5879 上安装 32 位版本并完成试播。可以从 Primelis 的「我的应用」打开「影视」。[安装、点播配置和真机记录](docs/fongmi.md)
+
 ## 遥控器操作
 
 | 位置 | 操作 | 作用 |
