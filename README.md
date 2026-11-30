@@ -143,6 +143,10 @@ APK 里打包了 **3 段视频 + 6 张图片**（`res/raw/`），首次启动后
 选择主题里显示为「内置 · 滩涂落日 / 云海雪山 / 翠影小鸟」和「内置 · 橙光 1~6」。
 装完就有默认可选，不需要电视上有素材、也不需要存储权限。
 
+主题页默认扫描电视的 `Movies`、`Pictures`、`DCIM` 和 `Download` 等常用目录。
+可用遥控器打开「选择文件夹」，进入目标目录后选「使用此文件夹」。应用记住所选位置，
+显示该文件夹直接包含的图片和视频，以及内置主题。通过「恢复自动扫描」可切回默认目录。
+
 ## 守护什么时候会失效
 
 系统冻结进程或升级 APK 后，守护可能处于已启用但未绑定的状态。若主页键落到 TCL 桌面，先用 `adb shell dumpsys accessibility` 查看守护是否启用和绑定，再重启电视验证。支持固件「开机进入」的电视仍可由固件直接启动 Primelis。
@@ -189,7 +193,7 @@ cd app
 - **待机规避**（TCL MT5879 固件 bug，Aerial issue #371）：无障碍守护启用时电视唤不醒。
   收到电源键、或 `ACTION_SCREEN_OFF` 时立刻把自己从 `enabled_accessibility_services` 摘掉，
   `ACTION_SCREEN_ON` 时再加回并重新绑定
-- **选择主题**：`PickerActivity` 扫描 `Movies/Pictures/DCIM/Download` + 内置资源，缩略图异步生成
+- **选择主题**：`PickerActivity` 扫描默认目录或选定的文件夹，并显示内置素材
 
 ## 许可
 

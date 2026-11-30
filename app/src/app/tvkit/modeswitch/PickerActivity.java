@@ -1,8 +1,11 @@
 package app.tvkit.modeswitch;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.BitmapShader;
@@ -14,9 +17,15 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.media.MediaMetadataRetriever;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -26,6 +35,7 @@ import android.widget.Toast;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -58,8 +68,11 @@ public class PickerActivity extends Activity {
 
     private static final String PREF = "modeswitch";
     private static final String KEY_SOURCE = "bg_source";
+    private static final String KEY_THEME_FOLDER = "theme_folder";
+    private static final int REQUEST_MEDIA = 1;
 
     private View firstCell;
+    private View folderButton;
 
     /** 一条可选主题：文件 + 是否视频 + 时长（视频才有）。 */
     private static class Item {
@@ -81,22 +94,47 @@ public class PickerActivity extends Activity {
     }
 
     private View build() {
+        firstCell = null;
+        String selectedPath = prefs().getString(KEY_THEME_FOLDER, "");
+        File selectedFolder = selectedPath.isEmpty() ? null : new File(selectedPath);
+        File[] customFiles = selectedFolder == null ? null : selectedFolder.listFiles();
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(0xFF0B0F14);
         root.setPadding(dp(72), dp(40), dp(72), dp(30));
         root.setClipChildren(false);
 
-        root.addView(label("选择主题", 34, 0xFFF6F8FB, true));
-        root.addView(label("视频 = 动态主题（放 电影/ 目录）· 图片 = 静态背景（放 图片/ 目录）· 也可以用 adb push",
-                14, 0x59F6F8FB, false), margin(0, dp(6), 0, dp(20)));
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(label("选择主题", 34, 0xFFF6F8FB, true),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        Button chooseFolder = new Button(this);
+        chooseFolder.setText("选择文件夹");
+        chooseFolder.setFocusableInTouchMode(true);
+        chooseFolder.setOnClickListener(view -> chooseFolder());
+        folderButton = chooseFolder;
+        header.addView(chooseFolder);
+        root.addView(header);
 
-        List<Item> videos = scanVideos();
-        List<Item> images = scanImages();
+        String description = selectedFolder == null
+                ? "自动扫描 · 电影 / 图片 / 相机 / 下载"
+                : "主题文件夹 · " + selectedPath;
+        if (selectedFolder != null) {
+            if (customFiles == null) description += " · 当前无法读取";
+            else if (!hasMedia(customFiles)) {
+                description += " · 没有可用的图片或视频";
+            }
+        }
+        TextView source = label(description, 14, 0x99F6F8FB, false);
+        source.setMaxLines(2);
+        source.setEllipsize(TextUtils.TruncateAt.END);
+        root.addView(source, margin(0, dp(6), 0, dp(20)));
 
+        List<Item> videos = scanVideos(selectedFolder, customFiles);
+        List<Item> images = scanImages(selectedFolder, customFiles);
         if (videos.isEmpty() && images.isEmpty()) {
-            root.addView(label("还没有素材。\n\n用电脑执行：adb push 视频.mp4 /sdcard/Movies/",
-                    18, 0x99F6F8FB, false));
+            root.addView(label("还没有主题素材", 18, 0x99F6F8FB, false));
             return root;
         }
 
@@ -123,6 +161,103 @@ public class PickerActivity extends Activity {
 
         root.addView(label("OK 应用 · 返回键取消", 13, 0x40F6F8FB, false), margin(0, dp(12), 0, 0));
         return root;
+    }
+
+    private void chooseFolder() {
+        String[] permissions = Build.VERSION.SDK_INT >= 33
+                ? new String[]{Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO}
+                : new String[]{Manifest.permission.READ_EXTERNAL_STORAGE};
+        if (Build.VERSION.SDK_INT >= 23 && !hasMediaPermission(permissions)
+                && prefs().getString(KEY_THEME_FOLDER, "").isEmpty()) {
+            requestPermissions(permissions, REQUEST_MEDIA);
+            return;
+        }
+        showStorageLocations();
+    }
+
+    private boolean hasMediaPermission(String[] permissions) {
+        for (String permission : permissions) {
+            if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return true;
+        }
+        return false;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode != REQUEST_MEDIA) return;
+        for (int result : results) {
+            if (result == PackageManager.PERMISSION_GRANTED) {
+                showStorageLocations();
+                return;
+            }
+        }
+        Toast.makeText(this, "允许访问照片和视频后，就可以选择主题文件夹", Toast.LENGTH_SHORT).show();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void showStorageLocations() {
+        File internal = Environment.getExternalStorageDirectory();
+        ArrayList<File> locations = new ArrayList<>();
+        locations.add(internal);
+        if (Build.VERSION.SDK_INT >= 30) {
+            StorageManager storage = getSystemService(StorageManager.class);
+            if (storage != null) {
+                for (StorageVolume volume : storage.getStorageVolumes()) {
+                    File directory = volume.getDirectory();
+                    if (!volume.isPrimary() && directory != null) locations.add(directory);
+                }
+            }
+        }
+        if (locations.size() == 1) {
+            showFolder(internal, internal);
+            return;
+        }
+        String[] names = new String[locations.size()];
+        names[0] = "电视内置存储";
+        for (int i = 1; i < names.length; i++) names[i] = locations.get(i).getAbsolutePath();
+        folderDialog("选择存储位置")
+                .setItems(names, (dialog, which) -> showFolder(locations.get(which), locations.get(which)))
+                .show();
+    }
+
+    private void showFolder(File root, File folder) {
+        File[] children = folder.listFiles(f -> f.isDirectory() && !f.isHidden());
+        if (children == null) {
+            Toast.makeText(this, "无法读取这个文件夹", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Arrays.sort(children, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        String[] names = new String[children.length + 1];
+        names[0] = folder.equals(root) ? "返回主题列表" : "上一级";
+        for (int i = 0; i < children.length; i++) names[i + 1] = children[i].getName();
+        folderDialog(folder.getAbsolutePath())
+                .setItems(names, (dialog, which) -> {
+                    if (which > 0) showFolder(root, children[which - 1]);
+                    else if (!folder.equals(root)) showFolder(root, folder.getParentFile());
+                })
+                .setPositiveButton("使用此文件夹", (dialog, which) -> {
+                    if (folder.listFiles() == null) {
+                        Toast.makeText(this, "无法读取这个文件夹", Toast.LENGTH_SHORT).show();
+                    } else {
+                        setThemeFolder(folder.getAbsolutePath());
+                    }
+                })
+                .show();
+    }
+
+    private AlertDialog.Builder folderDialog(String title) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(title);
+        if (!prefs().getString(KEY_THEME_FOLDER, "").isEmpty()) {
+            builder.setNeutralButton("恢复自动扫描", (dialog, which) -> setThemeFolder(""));
+        }
+        return builder;
+    }
+
+    private void setThemeFolder(String path) {
+        prefs().edit().putString(KEY_THEME_FOLDER, path).apply();
+        setContentView(build());
+        focusFirstTheme();
     }
 
     private View section(String title, int count, String hint) {
@@ -189,7 +324,7 @@ public class PickerActivity extends Activity {
         String active = prefs().getString(KEY_SOURCE, "");
         final Tile tile = new Tile(this, bmp, dp(video ? 20 : 24),
                 video ? duration(item.durationMs) : null,
-                active.equals(item.file.getName()));
+                active.equals(item.file.getName()) || active.equals(sourcePath(item.file)));
         cardBox.addView(tile, new FrameLayout.LayoutParams(-1, -1));
         if (video) {
             final Tile t2 = tile;
@@ -414,54 +549,56 @@ public class PickerActivity extends Activity {
         return n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp");
     }
 
-    private List<Item> scanVideos() {
+    private static boolean hasMedia(File[] files) {
+        for (File file : files) {
+            if (file.isFile() && (isVideo(file) || isImage(file))) return true;
+        }
+        return false;
+    }
+
+    private List<Item> scanVideos(File selectedFolder, File[] customFiles) {
         List<Item> out = new ArrayList<>();
         for (File f : Builtins.videos(this)) {
             out.add(new Item(f, true, durationOf(f)));
         }
+        if (selectedFolder != null) {
+            addMedia(out, customFiles, true);
+            return out;
+        }
         for (String d : VIDEO_DIRS) {
-            File[] files = new File(d).listFiles();
-            if (files == null) continue;
-            List<File> sorted = new ArrayList<>(Arrays.asList(files));
-            // 视频按文件名排（01-/02- 这种前缀就是想要的顺序），同名目录优先
-            java.util.Collections.sort(sorted, new Comparator<File>() {
-                @Override
-                public int compare(File a, File b) {
-                    return a.getName().compareToIgnoreCase(b.getName());
-                }
-            });
-            for (File f : sorted) {
-                if (!f.isFile() || !isVideo(f)) continue;
-                if (contains(out, f)) continue;
-                out.add(new Item(f, true, durationOf(f)));
-                if (out.size() >= MAX_VIDEOS) return out;
-            }
+            addMedia(out, new File(d).listFiles(), true);
+            if (out.size() >= MAX_VIDEOS) break;
         }
         return out;
     }
 
-    private List<Item> scanImages() {
+    private List<Item> scanImages(File selectedFolder, File[] customFiles) {
         List<Item> out = new ArrayList<>();
         for (File f : Builtins.images(this)) {
             out.add(new Item(f, false, 0));
         }
+        if (selectedFolder != null) {
+            addMedia(out, customFiles, false);
+            return out;
+        }
         for (String d : IMAGE_DIRS) {
-            File[] files = new File(d).listFiles();
-            if (files == null) continue;
-            Arrays.sort(files, new Comparator<File>() {
-                @Override
-                public int compare(File a, File b) {
-                    return Long.compare(b.lastModified(), a.lastModified());
-                }
-            });
-            for (File f : files) {
-                if (!f.isFile() || !isImage(f)) continue;
-                if (contains(out, f)) continue;
-                out.add(new Item(f, false, 0));
-                if (out.size() >= MAX_IMAGES) return out;
-            }
+            addMedia(out, new File(d).listFiles(), false);
+            if (out.size() >= MAX_IMAGES) break;
         }
         return out;
+    }
+
+    private void addMedia(List<Item> out, File[] files, boolean video) {
+        if (files == null) return;
+        Comparator<File> order = video ? (a, b) -> a.getName().compareToIgnoreCase(b.getName())
+                : (a, b) -> Long.compare(b.lastModified(), a.lastModified());
+        Arrays.sort(files, order);
+        int limit = video ? MAX_VIDEOS : MAX_IMAGES;
+        for (File file : files) {
+            if (out.size() >= limit) break;
+            if (!file.isFile() || !(video ? isVideo(file) : isImage(file)) || contains(out, file)) continue;
+            out.add(new Item(file, video, video ? durationOf(file) : 0));
+        }
     }
 
     /** 界面上去掉扩展名，"01 云海日出.mp4" 显示成 "01 云海日出"。 */
@@ -471,8 +608,17 @@ public class PickerActivity extends Activity {
         return dot > 0 ? n.substring(0, dot) : n;
     }
 
-    private static boolean contains(List<Item> list, File f) {        for (Item i : list) if (i.file.getAbsolutePath().equals(f.getAbsolutePath())) return true;
+    private static boolean contains(List<Item> list, File f) {
+        for (Item i : list) if (i.file.getAbsolutePath().equals(f.getAbsolutePath())) return true;
         return false;
+    }
+
+    private static String sourcePath(File file) {
+        try {
+            return file.getCanonicalPath();
+        } catch (IOException e) {
+            return file.getAbsolutePath();
+        }
     }
 
     private static long durationOf(File f) {
@@ -564,7 +710,7 @@ public class PickerActivity extends Activity {
                     other.delete();
                     prefs().edit()
                             .putString("bg_type", item.video ? "video" : "image")
-                            .putString(KEY_SOURCE, item.file.getName())
+                            .putString(KEY_SOURCE, sourcePath(item.file))
                             .apply();
                 } catch (Exception e) {
                     error = e.getClass().getSimpleName();
@@ -594,13 +740,13 @@ public class PickerActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (firstCell != null) {
-            firstCell.post(new Runnable() {
-                @Override
-                public void run() {
-                    firstCell.requestFocus();
-                }
-            });
+        focusFirstTheme();
+    }
+
+    private void focusFirstTheme() {
+        View first = firstCell == null ? folderButton : firstCell;
+        if (first != null) {
+            first.post(first::requestFocus);
         }
     }
 
